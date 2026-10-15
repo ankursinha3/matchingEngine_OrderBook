@@ -19,6 +19,9 @@
 #include <tuple>
 #include <format>
 #include <cstdint>
+#include <stdexcept>   // FIX: std::logic_error lives here
+#include <functional>  // FIX: std::greater / std::less
+#include <iterator>    // FIX: std::prev
 
 enum class OrderType{
     GoodTillCancel,
@@ -176,7 +179,7 @@ public:
     const TradeInfo& GetBidTrade() const {
         return bidTrade_;
     }
-    const TradeInfo& GetASkTrade() const {
+    const TradeInfo& GetAskTrade() const {  // FIX: typo GetASkTrade
         return askTrade_;
     }
 
@@ -198,7 +201,7 @@ private:
     std::map<Price, OrderPointers, std::less<Price>>asks_;
     std::unordered_map<OrderId, OrderEntry> orders_;
 
-    bool canMatch(Side side, Price price) {
+    bool canMatch(Side side, Price price) const {  // FIX: const, it doesn't modify the book
         if (side == Side::Buy) {
             if (asks_.empty()) {
                 return false;
@@ -215,25 +218,34 @@ private:
     }
 
 
-    Trades matchOrders() {
-        Trades trades;
-        trades.reserve(orders_.size());
+    // FIX: takes the side of the incoming (aggressive) order, so trades can be
+    // priced at the RESTING order's price.
+    Trades matchOrders(Side aggressorSide) {
+        Trades trades;  // FIX: removed reserve(orders_.size()), it over-allocated
 
         while (true) {
             if (bids_.empty() || asks_.empty()) {
                 break;
             }
 
-            auto& [bidPrice, bids] = *bids_.begin();
-            auto& [askPrice, asks] = *asks_.begin();
+            // FIX: keep map iterators so the levels can be erased safely AFTER the inner loop
+            auto bidLevel = bids_.begin();
+            auto askLevel = asks_.begin();
+            auto& [bidPrice, bids] = *bidLevel;
+            auto& [askPrice, asks] = *askLevel;
 
             if (bidPrice < askPrice) {
                 break;
             }
 
+            // FIX: both sides of a trade execute at the resting order's price
+            const Price tradePrice = (aggressorSide == Side::Buy) ? askPrice : bidPrice;
+
             while (bids.size() && asks.size()) {
-                auto& bid = bids.front();
-                auto& ask = asks.front();
+                // FIX: copy the shared_ptrs instead of taking references.
+                // pop_front() destroys the list node; a reference would dangle.
+                auto bid = bids.front();
+                auto ask = asks.front();
 
                 Quantity quantity = std::min(bid->GetRemainingQuantity(), ask->GetRemainingQuantity());
 
@@ -250,42 +262,32 @@ private:
                     orders_.erase(ask->GetOrderId());
                 }
 
-                if (bids.empty()) {
-                    bids_.erase(bidPrice);
-                }
-
-                if (asks.empty()) {
-                    asks_.erase(askPrice);
-                }
-
                 trades.push_back(Trade{
-                    TradeInfo{bid->GetOrderId(), bid->GetPrice(),quantity},
-                    TradeInfo{ask->GetOrderId(), ask->GetPrice(), quantity}
+                    TradeInfo{bid->GetOrderId(), tradePrice, quantity},
+                    TradeInfo{ask->GetOrderId(), tradePrice, quantity}
                 });
             }
 
-            if (!bids.empty()) {
-                auto& [_, bids] = *bids_.begin();
-                auto& order = bids.front();
-
-                if (order->GetOrderType() == OrderType::FillAndKill) {
-                    CancelOrder(order->GetOrderId());
-                }
-
-                if (!asks_.empty()) {
-                    auto& [_,asks] = *asks_.begin();
-                    auto& order = asks.front();
-
-                    if (order->GetOrderType() == OrderType::FillAndKill) {
-                        CancelOrder(order->GetOrderId());
-                    }
-                }
+            // FIX: erase empty levels only after we stop using `bids`/`asks`/`bidPrice`/`askPrice`.
+            // Erasing inside the loop destroyed the map node those references point into.
+            if (bids.empty()) {
+                bids_.erase(bidLevel);
             }
+            if (asks.empty()) {
+                asks_.erase(askLevel);
+            }
+
+            // FIX: removed the FillAndKill block that was here (misnested braces, and it only
+            // checked the front order). FAK is now handled once, at the end of AddOrder.
         }
         return trades;
     }
 public:
     Trades AddOrder(OrderPointer order) {
+        // FIX: reject null and zero-quantity orders (a 0-qty order would sit in the book forever)
+        if (!order || order->GetRemainingQuantity() == 0) {
+            return { };
+        }
         if (orders_.contains(order->GetOrderId())) {
             return { };
         }
@@ -298,15 +300,22 @@ public:
         if (order->GetSide() == Side::Buy) {
             auto& orders = bids_[order->GetPrice()];
             orders.push_back(order);
-            iterator = std::next(orders.begin(),orders.size()-1);
+            iterator = std::prev(orders.end());  // FIX: O(1); std::next walked the whole list
         }else {
             auto& orders = asks_[order->GetPrice()];
             orders.push_back(order);
-            iterator = std::next(orders.begin(), orders.size()-1);
+            iterator = std::prev(orders.end());  // FIX: O(1)
         }
 
         orders_.insert({order->GetOrderId(), OrderEntry{order, iterator}});
-        return matchOrders();
+        Trades trades = matchOrders(order->GetSide());
+
+        // FIX: a FillAndKill order must never rest. Whatever is left after matching
+        // is cancelled here, in one place.
+        if (order->GetOrderType() == OrderType::FillAndKill && orders_.contains(order->GetOrderId())) {
+            CancelOrder(order->GetOrderId());
+        }
+        return trades;
     }
 
     void CancelOrder(OrderId orderId) {
@@ -341,14 +350,17 @@ public:
             }
         }
     }
-    Trades matchOrders(OrderModify order){
-        if (!orders_.contains(order.GetOrderId())) {
+    // FIX: renamed from matchOrders(OrderModify), it was overloading the private matcher
+    Trades ModifyOrder(OrderModify order){
+        if (!orders_.contains(order.GetOrderId()) || order.GetQuantity() == 0) {
             return{ };
         }
 
-        const auto& [existingOrder, _] = orders_.at(order.GetOrderId());
+        // FIX: copy the type BEFORE CancelOrder erases the entry.
+        // The old `const auto& [existingOrder, _]` was a reference into the erased entry.
+        const OrderType type = orders_.at(order.GetOrderId()).order_->GetOrderType();
         CancelOrder(order.GetOrderId());
-        return AddOrder(order.ToOrderPointer(existingOrder->GetOrderType()));
+        return AddOrder(order.ToOrderPointer(type));
 
     }
 
@@ -359,8 +371,8 @@ public:
     OrderbookLevelInfos GetOrderInfos() const {
         LevelInfos bidInfos, askInfos;
 
-        bidInfos.reserve(orders_.size());
-        askInfos.reserve(orders_.size());
+        bidInfos.reserve(bids_.size());  // FIX: one entry per price level, not per order
+        askInfos.reserve(asks_.size());
 
         auto CreateLevelInfos = [](Price price, const OrderPointers& orders) {
             return LevelInfo{
@@ -392,5 +404,17 @@ int main() {
     std::cout << orderbook.Size() << std::endl;
     orderbook.CancelOrder(orderId);
     std::cout << orderbook.Size() << std::endl;
+
+    // Crossing example: two resting sells, then a buy that sweeps both levels.
+    orderbook.AddOrder(std::make_shared<Order>(OrderType::GoodTillCancel, 2, Side::Sell, 101, 5));
+    orderbook.AddOrder(std::make_shared<Order>(OrderType::GoodTillCancel, 3, Side::Sell, 102, 5));
+    Trades trades = orderbook.AddOrder(std::make_shared<Order>(OrderType::GoodTillCancel, 4, Side::Buy, 102, 7));
+    for (const auto& trade : trades) {
+        std::cout << "TRADE bid=" << trade.GetBidTrade().orderId_
+                  << " ask=" << trade.GetAskTrade().orderId_
+                  << " price=" << trade.GetBidTrade().price_
+                  << " qty=" << trade.GetBidTrade().quantity_ << std::endl;
+    }
+    std::cout << orderbook.Size() << std::endl;  // 1: order 3 has 3 left at 102
     return 0;
 }
