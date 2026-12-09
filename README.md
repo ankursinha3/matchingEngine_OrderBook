@@ -36,7 +36,24 @@ Both the `std::map` and `std::list` are node-based, so every order costs heap al
 
 ## Performance
 
-Benchmark: _to be added._ The plan is a replay of 1M mixed adds, cancels and crossing orders on one core, reporting throughput and p50/p99 latency per operation.
+`bench.cpp` replays 1M pre-generated operations (~70% adds, of which ~10% cross the spread, and ~30% cancels) on one core after a 10k-operation warm-up, timing each operation with `std::chrono::steady_clock`.
+
+Measured on a MacBook Air (Apple Silicon), Release build:
+
+| Metric | Result |
+|---|---|
+| Throughput (per-op timing included) | 7.82M ops/s |
+| p50 latency | 83 ns |
+| p99 latency | 458 ns |
+| p99.9 latency | 1,167 ns |
+
+The p99 is about 5.5× the median and p99.9 about 14×, which is the tail the next steps below aim to explain.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/orderbook_bench
+```
 
 ## Next steps
 
