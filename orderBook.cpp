@@ -19,10 +19,9 @@
 #include <tuple>
 #include <format>
 #include <cstdint>
-#include <stdexcept>   // FIX: std::logic_error lives here
-#include <functional>  // FIX: std::greater / std::less
-#include <iterator>    // FIX: std::prev
-
+#include <stdexcept>
+#include <functional>
+#include <iterator>
 enum class OrderType{
     GoodTillCancel,
     FillAndKill
@@ -397,6 +396,7 @@ public:
 
 };
 
+#ifndef ORDERBOOK_NO_MAIN
 int main() {
     Orderbook orderbook;
     const OrderId orderId = 1;
@@ -418,3 +418,4 @@ int main() {
     std::cout << orderbook.Size() << std::endl;  // 1: order 3 has 3 left at 102
     return 0;
 }
+#endif
